@@ -21,18 +21,18 @@ static_assert(
     framebuffer::size ==
     ssd1322::framebuffer_size);
 
-constexpr uint UP_BUTTON_PIN = 2;
-constexpr uint DOWN_BUTTON_PIN = 3;
-constexpr uint ENTER_BUTTON_PIN = 4;
+constexpr uint UP_BUTTON_PIN = 10;
+constexpr uint DOWN_BUTTON_PIN = 11;
+constexpr uint ENTER_BUTTON_PIN = 12;
 
-constexpr uint ROTARY_POSITION_1_PIN = 5;
-constexpr uint ROTARY_POSITION_2_PIN = 6;
-constexpr uint ROTARY_POSITION_3_PIN = 7;
-constexpr uint ROTARY_POSITION_4_PIN = 8;
-constexpr uint ROTARY_POSITION_5_PIN = 9;
-constexpr uint ROTARY_POSITION_6_PIN = 10;
-constexpr uint ROTARY_POSITION_7_PIN = 11;
-constexpr uint ROTARY_POSITION_8_PIN = 12;
+constexpr uint ROTARY_POSITION_1_PIN = 2;
+constexpr uint ROTARY_POSITION_2_PIN = 3;
+constexpr uint ROTARY_POSITION_3_PIN = 4;
+constexpr uint ROTARY_POSITION_4_PIN = 5;
+constexpr uint ROTARY_POSITION_5_PIN = 6;
+constexpr uint ROTARY_POSITION_6_PIN = 7;
+constexpr uint ROTARY_POSITION_7_PIN = 8;
+constexpr uint ROTARY_POSITION_8_PIN = 9;
 
 constexpr uint rotary_pins[] = {
     ROTARY_POSITION_1_PIN,
@@ -3580,17 +3580,17 @@ int main()
 
     std::printf(
         "=== MEDUSA FULL UI PROTOTYPE ===\n");
-    std::printf("UP pin: GP2\n");
-    std::printf("DOWN pin: GP3\n");
-    std::printf("ENTER pin: GP4\n");
-    std::printf("Rotary position 1: GP5 SETTINGS\n");
-    std::printf("Rotary position 2: GP6 CALIBRATE\n");
-    std::printf("Rotary position 3: GP7 PRIME\n");
-    std::printf("Rotary position 4: GP8 SAMPLE\n");
-    std::printf("Rotary position 5: GP9 FLUSH\n");
-    std::printf("Rotary position 6: GP10 LOG\n");
-    std::printf("Rotary position 7: GP11 CLOCK\n");
-    std::printf("Rotary position 8: GP12 RESERVED\n");
+    std::printf("UP pin: GP10\n");
+    std::printf("DOWN pin: GP11\n");
+    std::printf("ENTER pin: GP12\n");
+    std::printf("Rotary position 1: GP2 SETTINGS\n");
+    std::printf("Rotary position 2: GP3 CALIBRATE\n");
+    std::printf("Rotary position 3: GP4 PRIME\n");
+    std::printf("Rotary position 4: GP5 SAMPLE\n");
+    std::printf("Rotary position 5: GP6 FLUSH\n");
+    std::printf("Rotary position 6: GP7 LOG\n");
+    std::printf("Rotary position 7: GP8 CLOCK\n");
+    std::printf("Rotary position 8: GP9 RESERVED\n");
     std::printf(
         "All inputs use RP2040 internal pull-ups\n");
     std::printf("Buttons and selections are active-low\n");
