@@ -35,6 +35,16 @@ bool request_full_frame(
     const uint8_t* framebuffer,
     std::size_t length);
 
+// Schedule an automatic full or dirty-region runtime update.
+// The first update after a reset is always full. Later updates compare
+// against the last successfully displayed frame; an unchanged frame
+// succeeds immediately without making busy() true.
+// The framebuffer must remain valid and unchanged until busy()
+// becomes false when a transfer is scheduled.
+bool request_frame_update(
+    const uint8_t* framebuffer,
+    std::size_t length);
+
 // Advance the non-blocking SPI/DMA state machine. This function
 // never waits for DMA or SPI hardware and should be called often.
 void service();

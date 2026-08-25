@@ -3549,7 +3549,7 @@ bool render_current_page(const UiState& ui)
 void refresh_display(const UiState& ui)
 {
     // The caller guarantees that DMA is idle before touching the single
-    // framebuffer. Once accepted, request_full_frame() owns its contents
+    // framebuffer. Once accepted, request_frame_update() owns its contents
     // until ssd1322::busy() becomes false.
     framebuffer::clear(black);
 
@@ -3559,7 +3559,7 @@ void refresh_display(const UiState& ui)
             "Medusa Full UI rendering failed");
     }
 
-    if (!ssd1322::request_full_frame(
+    if (!ssd1322::request_frame_update(
             framebuffer::data(),
             framebuffer::data_size()))
     {

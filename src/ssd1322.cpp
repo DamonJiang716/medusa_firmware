@@ -51,6 +51,77 @@ constexpr uint8_t SSD1322_CMD_ENHANCEMENT_B           = 0xD1;
 constexpr uint8_t SSD1322_CMD_COMMAND_LOCK            = 0xFD;
 
 
+// NHD-2.8-25664UC visible GDDRAM window. Each SSD1322 column
+// contains four visible pixels, or two packed framebuffer bytes.
+constexpr uint8_t visible_column_start = 0x1C;
+constexpr uint8_t visible_column_end   = 0x5B;
+constexpr uint8_t visible_row_start    = 0x00;
+constexpr uint8_t visible_row_end      = 0x3F;
+
+constexpr std::size_t framebuffer_row_stride =
+    ssd1322::display_width /
+    ssd1322::pixels_per_byte;
+
+constexpr std::size_t framebuffer_bytes_per_column = 2;
+
+// A dirty rectangle at or above 75% of a full frame uses the explicit
+// full-frame path. This avoids partial-transfer bookkeeping when the
+// SPI traffic saving is small.
+constexpr std::size_t full_frame_fallback_threshold =
+    ssd1322::framebuffer_size * 3 / 4;
+
+constexpr std::size_t align_dirty_start_byte(
+    std::size_t byte_column)
+{
+    return byte_column &
+           ~(framebuffer_bytes_per_column - 1);
+}
+
+
+constexpr std::size_t align_dirty_end_byte(
+    std::size_t byte_column)
+{
+    return byte_column |
+           (framebuffer_bytes_per_column - 1);
+}
+
+
+constexpr uint8_t framebuffer_byte_to_display_column(
+    std::size_t byte_column)
+{
+    return static_cast<uint8_t>(
+        visible_column_start +
+        byte_column / framebuffer_bytes_per_column);
+}
+
+
+static_assert(framebuffer_row_stride == 128);
+static_assert(
+    framebuffer_row_stride *
+        ssd1322::display_height ==
+    ssd1322::framebuffer_size);
+static_assert(
+    (static_cast<std::size_t>(visible_column_end) -
+        visible_column_start + 1) *
+        framebuffer_bytes_per_column ==
+    framebuffer_row_stride);
+static_assert(
+    static_cast<std::size_t>(visible_row_end) -
+        visible_row_start + 1 ==
+    ssd1322::display_height);
+static_assert(full_frame_fallback_threshold == 6144);
+static_assert(align_dirty_start_byte(0) == 0);
+static_assert(align_dirty_end_byte(0) == 1);
+static_assert(align_dirty_start_byte(127) == 126);
+static_assert(align_dirty_end_byte(127) == 127);
+static_assert(
+    framebuffer_byte_to_display_column(0) ==
+    visible_column_start);
+static_assert(
+    framebuffer_byte_to_display_column(127) ==
+    visible_column_end);
+
+
 // ============================================================
 // Runtime SPI/DMA transaction queue
 // ============================================================
@@ -66,6 +137,30 @@ enum class TransferState
     Idle,
     DmaActive,
     WaitingForSpiIdle
+};
+
+enum class FrameUpdateKind : uint8_t
+{
+    None,
+    Full,
+    Partial
+};
+
+struct DirtyRegion
+{
+    uint8_t first_row = 0;
+    uint8_t last_row = 0;
+    uint8_t first_byte_column = 0;
+    uint8_t last_byte_column = 0;
+    std::size_t bytes_per_row = 0;
+    std::size_t payload_length = 0;
+};
+
+struct ActiveFrameUpdate
+{
+    FrameUpdateKind kind = FrameUpdateKind::None;
+    DirtyRegion region = {};
+    const uint8_t* full_frame_source = nullptr;
 };
 
 struct SpiTransaction
@@ -95,7 +190,27 @@ int rx_dma_channel = -1;
 // without allocating a second framebuffer-sized buffer.
 volatile uint8_t rx_discard = 0;
 
+// This shadow represents only bytes whose transfer has completed all
+// the way through SPI and whose transaction has released CS.
+uint8_t displayed_framebuffer_shadow[
+    ssd1322::framebuffer_size] = {};
+
+// A multi-row partial rectangle is not contiguous in the normal
+// framebuffer, so its selected row slices are compacted here before
+// DMA starts. The storage remains untouched for the entire request.
+uint8_t partial_transfer_staging[
+    ssd1322::framebuffer_size] = {};
+
+static_assert(
+    sizeof(displayed_framebuffer_shadow) ==
+    ssd1322::framebuffer_size);
+static_assert(
+    sizeof(partial_transfer_staging) ==
+    ssd1322::framebuffer_size);
+
+bool displayed_framebuffer_valid = false;
 bool frame_request_active = false;
+ActiveFrameUpdate active_frame_update = {};
 
 
 bool dma_channels_available()
@@ -120,6 +235,7 @@ void clear_transaction_queue()
     transaction_count = 0;
     transfer_state = TransferState::Idle;
     frame_request_active = false;
+    active_frame_update = {};
 }
 
 
@@ -347,6 +463,384 @@ bool start_next_transaction()
 }
 
 
+void copy_framebuffer_bytes(
+    uint8_t* destination,
+    const uint8_t* source,
+    std::size_t length)
+{
+    for (std::size_t index = 0;
+         index < length;
+         ++index)
+    {
+        destination[index] = source[index];
+    }
+}
+
+
+bool dirty_region_is_valid(
+    const DirtyRegion& region)
+{
+    if (region.first_row > region.last_row ||
+        region.last_row >= ssd1322::display_height ||
+        region.first_byte_column >
+            region.last_byte_column ||
+        region.last_byte_column >=
+            framebuffer_row_stride ||
+        (region.first_byte_column %
+            framebuffer_bytes_per_column) != 0 ||
+        ((region.last_byte_column + 1) %
+            framebuffer_bytes_per_column) != 0)
+    {
+        return false;
+    }
+
+    const std::size_t bytes_per_row =
+        static_cast<std::size_t>(
+            region.last_byte_column) -
+        region.first_byte_column + 1;
+
+    const std::size_t row_count =
+        static_cast<std::size_t>(region.last_row) -
+        region.first_row + 1;
+
+    if (bytes_per_row == 0 ||
+        row_count == 0 ||
+        row_count >
+            ssd1322::framebuffer_size /
+            bytes_per_row)
+    {
+        return false;
+    }
+
+    return region.bytes_per_row == bytes_per_row &&
+           region.payload_length ==
+               row_count * bytes_per_row &&
+           region.payload_length <=
+               ssd1322::framebuffer_size;
+}
+
+
+bool find_dirty_region(
+    const uint8_t* framebuffer,
+    DirtyRegion& region)
+{
+    std::size_t first_row = ssd1322::display_height;
+    std::size_t last_row = 0;
+    std::size_t first_byte_column =
+        framebuffer_row_stride;
+    std::size_t last_byte_column = 0;
+    bool changed = false;
+
+    for (std::size_t row = 0;
+         row < ssd1322::display_height;
+         ++row)
+    {
+        for (std::size_t byte_column = 0;
+             byte_column < framebuffer_row_stride;
+             ++byte_column)
+        {
+            const std::size_t index =
+                row * framebuffer_row_stride +
+                byte_column;
+
+            if (framebuffer[index] ==
+                displayed_framebuffer_shadow[index])
+            {
+                continue;
+            }
+
+            changed = true;
+
+            if (row < first_row)
+            {
+                first_row = row;
+            }
+
+            if (row > last_row)
+            {
+                last_row = row;
+            }
+
+            if (byte_column < first_byte_column)
+            {
+                first_byte_column = byte_column;
+            }
+
+            if (byte_column > last_byte_column)
+            {
+                last_byte_column = byte_column;
+            }
+        }
+    }
+
+    if (!changed)
+    {
+        region = {};
+        return false;
+    }
+
+    first_byte_column =
+        align_dirty_start_byte(first_byte_column);
+    last_byte_column =
+        align_dirty_end_byte(last_byte_column);
+
+    region.first_row =
+        static_cast<uint8_t>(first_row);
+    region.last_row =
+        static_cast<uint8_t>(last_row);
+    region.first_byte_column =
+        static_cast<uint8_t>(first_byte_column);
+    region.last_byte_column =
+        static_cast<uint8_t>(last_byte_column);
+    region.bytes_per_row =
+        last_byte_column - first_byte_column + 1;
+    region.payload_length =
+        (last_row - first_row + 1) *
+        region.bytes_per_row;
+
+    return true;
+}
+
+
+bool stage_partial_region(
+    const uint8_t* framebuffer,
+    const DirtyRegion& region)
+{
+    if (!dirty_region_is_valid(region))
+    {
+        return false;
+    }
+
+    std::size_t destination_index = 0;
+
+    for (std::size_t row = region.first_row;
+         row <= region.last_row;
+         ++row)
+    {
+        const std::size_t source_index =
+            row * framebuffer_row_stride +
+            region.first_byte_column;
+
+        if (source_index + region.bytes_per_row >
+                ssd1322::framebuffer_size ||
+            destination_index + region.bytes_per_row >
+                ssd1322::framebuffer_size)
+        {
+            return false;
+        }
+
+        copy_framebuffer_bytes(
+            partial_transfer_staging +
+                destination_index,
+            framebuffer + source_index,
+            region.bytes_per_row);
+
+        destination_index += region.bytes_per_row;
+    }
+
+    return destination_index ==
+           region.payload_length;
+}
+
+
+void commit_completed_frame_to_shadow()
+{
+    bool shadow_updated = false;
+
+    if (active_frame_update.kind ==
+            FrameUpdateKind::Full &&
+        active_frame_update.full_frame_source !=
+            nullptr)
+    {
+        copy_framebuffer_bytes(
+            displayed_framebuffer_shadow,
+            active_frame_update.full_frame_source,
+            ssd1322::framebuffer_size);
+        shadow_updated = true;
+    }
+    else if (active_frame_update.kind ==
+                 FrameUpdateKind::Partial &&
+             displayed_framebuffer_valid &&
+             dirty_region_is_valid(
+                 active_frame_update.region))
+    {
+        const DirtyRegion& region =
+            active_frame_update.region;
+        std::size_t source_index = 0;
+
+        for (std::size_t row = region.first_row;
+             row <= region.last_row;
+             ++row)
+        {
+            const std::size_t destination_index =
+                row * framebuffer_row_stride +
+                region.first_byte_column;
+
+            copy_framebuffer_bytes(
+                displayed_framebuffer_shadow +
+                    destination_index,
+                partial_transfer_staging +
+                    source_index,
+                region.bytes_per_row);
+
+            source_index += region.bytes_per_row;
+        }
+
+        shadow_updated =
+            source_index == region.payload_length;
+    }
+
+    displayed_framebuffer_valid =
+        shadow_updated;
+    active_frame_update = {};
+}
+
+
+bool schedule_frame_transfer(
+    uint8_t first_column,
+    uint8_t last_column,
+    uint8_t first_row,
+    uint8_t last_row,
+    const uint8_t* payload,
+    std::size_t payload_length,
+    const ActiveFrameUpdate& update)
+{
+    if (first_column < visible_column_start ||
+        last_column > visible_column_end ||
+        first_column > last_column ||
+        first_row < visible_row_start ||
+        last_row > visible_row_end ||
+        first_row > last_row ||
+        payload == nullptr ||
+        payload_length == 0 ||
+        payload_length > ssd1322::framebuffer_size ||
+        update.kind == FrameUpdateKind::None ||
+        !dma_channels_available() ||
+        async_busy_internal())
+    {
+        return false;
+    }
+
+    if (update.kind == FrameUpdateKind::Full)
+    {
+        if (first_column != visible_column_start ||
+            last_column != visible_column_end ||
+            first_row != visible_row_start ||
+            last_row != visible_row_end ||
+            payload_length != ssd1322::framebuffer_size ||
+            update.full_frame_source != payload)
+        {
+            return false;
+        }
+    }
+    else if (!dirty_region_is_valid(update.region) ||
+             first_column !=
+                 framebuffer_byte_to_display_column(
+                     update.region.first_byte_column) ||
+             last_column !=
+                 framebuffer_byte_to_display_column(
+                     update.region.last_byte_column) ||
+             first_row != update.region.first_row ||
+             last_row != update.region.last_row ||
+             payload != partial_transfer_staging ||
+             payload_length !=
+                 update.region.payload_length)
+    {
+        return false;
+    }
+
+    const uint8_t column_command[] = {
+        SSD1322_CMD_SET_COLUMN_ADDRESS
+    };
+    const uint8_t column_parameters[] = {
+        first_column, last_column
+    };
+    const uint8_t row_command[] = {
+        SSD1322_CMD_SET_ROW_ADDRESS
+    };
+    const uint8_t row_parameters[] = {
+        first_row, last_row
+    };
+    const uint8_t write_ram_command[] = {
+        SSD1322_CMD_WRITE_RAM
+    };
+
+    const bool queued =
+        enqueue_inline_transaction(
+            false,
+            column_command,
+            sizeof(column_command)) &&
+        enqueue_inline_transaction(
+            true,
+            column_parameters,
+            sizeof(column_parameters)) &&
+        enqueue_inline_transaction(
+            false,
+            row_command,
+            sizeof(row_command)) &&
+        enqueue_inline_transaction(
+            true,
+            row_parameters,
+            sizeof(row_parameters)) &&
+        enqueue_inline_transaction(
+            false,
+            write_ram_command,
+            sizeof(write_ram_command)) &&
+        enqueue_external_transaction(
+            true,
+            payload,
+            payload_length);
+
+    if (!queued)
+    {
+        clear_transaction_queue();
+        return false;
+    }
+
+    active_frame_update = update;
+    frame_request_active = true;
+
+    if (!start_next_transaction())
+    {
+        clear_transaction_queue();
+        return false;
+    }
+
+    if (update.kind == FrameUpdateKind::Full)
+    {
+        std::printf(
+            "OLED DMA FULL START bytes=%u\n",
+            static_cast<unsigned int>(
+                payload_length));
+    }
+    else
+    {
+        const unsigned int first_pixel =
+            static_cast<unsigned int>(
+                update.region.first_byte_column) * 2;
+        const unsigned int last_pixel =
+            (static_cast<unsigned int>(
+                update.region.last_byte_column) + 1) *
+                2 - 1;
+
+        std::printf(
+            "OLED DMA PARTIAL START rows=%u-%u "
+            "pixels=%u-%u columns=0x%02X-0x%02X "
+            "bytes=%u\n",
+            static_cast<unsigned int>(first_row),
+            static_cast<unsigned int>(last_row),
+            first_pixel,
+            last_pixel,
+            static_cast<unsigned int>(first_column),
+            static_cast<unsigned int>(last_column),
+            static_cast<unsigned int>(
+                payload_length));
+    }
+
+    return true;
+}
+
+
 // ============================================================
 // Low-level transfer helpers
 // ============================================================
@@ -555,6 +1049,10 @@ bool initialise_display()
 
 void ssd1322_hardware_reset()
 {
+    // A controller reset makes the software shadow unreliable. The next
+    // adaptive runtime request must therefore restore the complete frame.
+    displayed_framebuffer_valid = false;
+
     // RES# LOW resets the SSD1322.
     gpio_put(board::oled_res_pin, 0);
     // The datasheet recommends at least 100 us during power-on.
@@ -605,11 +1103,15 @@ void ssd1322_set_full_display_window()
     //
     // SSD1322 内部显存宽度大于这块 256 像素屏幕。
     // Newhaven 模块使用 0x1C 到 0x5B 这一段列地址。
-    ssd1322_set_column_address(0x1C, 0x5B);
+    ssd1322_set_column_address(
+        visible_column_start,
+        visible_column_end);
 
     // 64 visible rows: row 0 through row 63.
     // 64 个可见行：0 到 63。
-    ssd1322_set_row_address(0x00, 0x3F);
+    ssd1322_set_row_address(
+        visible_row_start,
+        visible_row_end);
 }
 
 
@@ -631,6 +1133,14 @@ bool write_full_frame(
         framebuffer,
         length);
 
+    // spi_write_blocking() and the helper's final CS HIGH have completed,
+    // so this frame is now safe to use as the displayed-frame shadow.
+    copy_framebuffer_bytes(
+        displayed_framebuffer_shadow,
+        framebuffer,
+        length);
+    displayed_framebuffer_valid = true;
+
     return true;
 }
 
@@ -647,66 +1157,83 @@ bool request_full_frame(
         return false;
     }
 
-    constexpr uint8_t column_command[] = {
-        SSD1322_CMD_SET_COLUMN_ADDRESS
-    };
-    constexpr uint8_t column_parameters[] = {
-        0x1C, 0x5B
-    };
-    constexpr uint8_t row_command[] = {
-        SSD1322_CMD_SET_ROW_ADDRESS
-    };
-    constexpr uint8_t row_parameters[] = {
-        0x00, 0x3F
-    };
-    constexpr uint8_t write_ram_command[] = {
-        SSD1322_CMD_WRITE_RAM
-    };
+    ActiveFrameUpdate update;
+    update.kind = FrameUpdateKind::Full;
+    update.full_frame_source = framebuffer;
 
-    // Small command and parameter bytes are copied into queue-owned
-    // storage. Only the long-lived framebuffer is referenced directly.
-    const bool queued =
-        enqueue_inline_transaction(
-            false,
-            column_command,
-            sizeof(column_command)) &&
-        enqueue_inline_transaction(
-            true,
-            column_parameters,
-            sizeof(column_parameters)) &&
-        enqueue_inline_transaction(
-            false,
-            row_command,
-            sizeof(row_command)) &&
-        enqueue_inline_transaction(
-            true,
-            row_parameters,
-            sizeof(row_parameters)) &&
-        enqueue_inline_transaction(
-            false,
-            write_ram_command,
-            sizeof(write_ram_command)) &&
-        enqueue_external_transaction(
-            true,
+    return schedule_frame_transfer(
+        visible_column_start,
+        visible_column_end,
+        visible_row_start,
+        visible_row_end,
+        framebuffer,
+        length,
+        update);
+}
+
+
+bool request_frame_update(
+    const uint8_t* framebuffer,
+    std::size_t length)
+{
+    if (framebuffer == nullptr ||
+        length != framebuffer_size ||
+        async_busy_internal())
+    {
+        return false;
+    }
+
+    // No completed frame exists after reset, so comparison is unsafe.
+    if (!displayed_framebuffer_valid)
+    {
+        return request_full_frame(
             framebuffer,
             length);
+    }
 
-    if (!queued)
+    DirtyRegion region;
+
+    if (!find_dirty_region(framebuffer, region))
     {
-        clear_transaction_queue();
+        // The OLED already contains this exact frame. Do not enqueue any
+        // transactions and do not enter a synthetic busy state.
+        return true;
+    }
+
+    if (!dirty_region_is_valid(region))
+    {
         return false;
     }
 
-    frame_request_active = true;
-
-    if (!start_next_transaction())
+    if (region.payload_length >=
+        full_frame_fallback_threshold)
     {
-        clear_transaction_queue();
+        return request_full_frame(
+            framebuffer,
+            length);
+    }
+
+    if (!stage_partial_region(
+            framebuffer,
+            region))
+    {
         return false;
     }
 
-    std::printf("OLED DMA START\n");
-    return true;
+    ActiveFrameUpdate update;
+    update.kind = FrameUpdateKind::Partial;
+    update.region = region;
+
+    return schedule_frame_transfer(
+        framebuffer_byte_to_display_column(
+            region.first_byte_column),
+        framebuffer_byte_to_display_column(
+            region.last_byte_column),
+        region.first_row,
+        region.last_row,
+        partial_transfer_staging,
+        region.payload_length,
+        update);
 }
 
 
@@ -773,6 +1300,15 @@ void service()
 
     const bool completed_frame =
         frame_request_active;
+
+    if (completed_frame)
+    {
+        // Both DMA channels are complete, SPI is idle, and CS is already
+        // HIGH. Only now may the shadow claim these bytes were displayed.
+        // busy() remains true throughout this bounded memory copy.
+        commit_completed_frame_to_shadow();
+    }
+
     frame_request_active = false;
 
     if (completed_frame)
