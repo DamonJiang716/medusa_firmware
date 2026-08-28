@@ -33,6 +33,12 @@ project(medusa_firmware C CXX ASM)
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
 
+# End-to-end Pico/AVR motor and encoder integration demo. Configure with
+# -DMEDUSA_AVR_INTEGRATION_TEST=OFF to build the original application.
+option(MEDUSA_AVR_INTEGRATION_TEST
+    "Run the Pico/AVR motor-control integration demo"
+    ON)
+
 # Add executable. Default name is the project name, version 0.1
 
 add_executable(medusa_firmware
@@ -63,6 +69,16 @@ target_link_libraries(medusa_firmware
         hardware_spi
         hardware_dma
         )
+
+if(MEDUSA_AVR_INTEGRATION_TEST)
+    target_compile_definitions(medusa_firmware PRIVATE
+        MEDUSA_AVR_INTEGRATION_TEST=1)
+    target_link_libraries(medusa_firmware
+        hardware_uart)
+else()
+    target_compile_definitions(medusa_firmware PRIVATE
+        MEDUSA_AVR_INTEGRATION_TEST=0)
+endif()
 
 pico_add_extra_outputs(medusa_firmware)
 

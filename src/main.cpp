@@ -5,6 +5,14 @@
 
 #include "pico/stdlib.h"
 
+#ifndef MEDUSA_AVR_INTEGRATION_TEST
+#define MEDUSA_AVR_INTEGRATION_TEST 0
+#endif
+
+#if MEDUSA_AVR_INTEGRATION_TEST
+#include "hardware/uart.h"
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +28,398 @@ static_assert(
 static_assert(
     framebuffer::size ==
     ssd1322::framebuffer_size);
+
+#if MEDUSA_AVR_INTEGRATION_TEST
+uart_inst_t* const avr_uart = uart0;
+
+constexpr uint avr_uart_tx_pin = 0;
+constexpr uint avr_uart_rx_pin = 1;
+constexpr uint avr_uart_baud_rate = 115'200;
+
+constexpr std::uint64_t integration_step_duration_us =
+    5'000'000;
+constexpr std::uint64_t integration_ack_timeout_us =
+    1'000'000;
+constexpr std::size_t uart_receive_line_capacity = 32;
+constexpr std::size_t uart_receive_batch_limit = 32;
+
+constexpr char speed_25_command[] = "SPEED,25\r\n";
+constexpr char speed_50_command[] = "SPEED,50\r\n";
+constexpr char speed_75_command[] = "SPEED,75\r\n";
+constexpr char speed_100_command[] = "SPEED,100\r\n";
+constexpr char stop_command[] = "STOP\r\n";
+
+struct IntegrationStep
+{
+    const char* command;
+    std::size_t command_length;
+    const char* expected_ack_value;
+};
+
+constexpr IntegrationStep integration_sequence[] = {
+    {speed_25_command, sizeof(speed_25_command) - 1, "25"},
+    {speed_50_command, sizeof(speed_50_command) - 1, "50"},
+    {speed_75_command, sizeof(speed_75_command) - 1, "75"},
+    {speed_100_command, sizeof(speed_100_command) - 1, "100"},
+    {speed_75_command, sizeof(speed_75_command) - 1, "75"},
+    {speed_50_command, sizeof(speed_50_command) - 1, "50"},
+    {speed_25_command, sizeof(speed_25_command) - 1, "25"},
+    {stop_command, sizeof(stop_command) - 1, "STOP"},
+};
+
+constexpr std::size_t integration_sequence_length =
+    sizeof(integration_sequence) /
+    sizeof(integration_sequence[0]);
+
+static_assert(integration_sequence_length == 8);
+
+struct IntegrationTestState
+{
+    std::size_t step_index = 0;
+    std::uint64_t step_started_us = 0;
+    bool ack_received = false;
+    bool ack_warning_printed = false;
+};
+
+struct UartLineReceiver
+{
+    char buffer[uart_receive_line_capacity] = {};
+    std::size_t length = 0;
+    bool discarding_overlong_line = false;
+};
+
+
+bool text_equals(
+    const char* left,
+    const char* right)
+{
+    while (*left != '\0' &&
+           *right != '\0')
+    {
+        if (*left != *right)
+        {
+            return false;
+        }
+
+        ++left;
+        ++right;
+    }
+
+    return *left == *right;
+}
+
+
+const char* payload_after_prefix(
+    const char* text,
+    const char* prefix)
+{
+    while (*prefix != '\0')
+    {
+        if (*text != *prefix)
+        {
+            return nullptr;
+        }
+
+        ++text;
+        ++prefix;
+    }
+
+    return text;
+}
+
+
+bool is_fixed_point_value(const char* value)
+{
+    if (*value == '+' ||
+        *value == '-')
+    {
+        ++value;
+    }
+
+    bool has_integer_digit = false;
+    bool has_decimal_point = false;
+    bool has_fraction_digit = false;
+
+    while (*value != '\0')
+    {
+        if (*value >= '0' &&
+            *value <= '9')
+        {
+            if (has_decimal_point)
+            {
+                has_fraction_digit = true;
+            }
+            else
+            {
+                has_integer_digit = true;
+            }
+        }
+        else if (*value == '.' &&
+                 !has_decimal_point &&
+                 has_integer_digit)
+        {
+            has_decimal_point = true;
+        }
+        else
+        {
+            return false;
+        }
+
+        ++value;
+    }
+
+    return has_integer_digit &&
+        has_decimal_point &&
+        has_fraction_digit;
+}
+
+
+void process_avr_line(
+    const char* line,
+    IntegrationTestState& state)
+{
+    std::printf("RX <- %s\n", line);
+
+    const char* const ack_value =
+        payload_after_prefix(line, "ACK,");
+
+    if (ack_value != nullptr)
+    {
+        const char* const expected_ack =
+            integration_sequence[
+                state.step_index].expected_ack_value;
+
+        if (text_equals(
+                ack_value,
+                expected_ack))
+        {
+            state.ack_received = true;
+            std::printf("AVR command accepted\n");
+        }
+        else
+        {
+            std::printf(
+                "WARNING: unexpected ACK,%s; expected ACK,%s\n",
+                ack_value,
+                expected_ack);
+        }
+
+        return;
+    }
+
+    const char* const rpm_value =
+        payload_after_prefix(line, "RPM,");
+
+    if (rpm_value != nullptr &&
+        is_fixed_point_value(rpm_value))
+    {
+        std::printf(
+            "Measured pump speed: %s RPM\n",
+            rpm_value);
+        return;
+    }
+
+    std::printf(
+        "WARNING: unrecognized AVR line\n");
+}
+
+
+void process_avr_byte(
+    char received,
+    UartLineReceiver& receiver,
+    IntegrationTestState& state)
+{
+    if (receiver.discarding_overlong_line)
+    {
+        if (received == '\n')
+        {
+            receiver.discarding_overlong_line = false;
+            receiver.length = 0;
+        }
+
+        return;
+    }
+
+    if (received == '\n')
+    {
+        if (receiver.length == 0 ||
+            receiver.buffer[receiver.length - 1] != '\r')
+        {
+            receiver.length = 0;
+            std::printf(
+                "WARNING: AVR line was not CRLF terminated\n");
+            return;
+        }
+
+        receiver.buffer[receiver.length - 1] = '\0';
+        process_avr_line(
+            receiver.buffer,
+            state);
+        receiver.length = 0;
+        return;
+    }
+
+    if (receiver.length >=
+        uart_receive_line_capacity - 1)
+    {
+        receiver.length = 0;
+        receiver.discarding_overlong_line = true;
+        std::printf(
+            "WARNING: AVR line exceeded receive buffer\n");
+        return;
+    }
+
+    receiver.buffer[receiver.length] =
+        received;
+    ++receiver.length;
+}
+
+
+void service_avr_uart(
+    UartLineReceiver& receiver,
+    IntegrationTestState& state)
+{
+    for (std::size_t count = 0;
+         count < uart_receive_batch_limit &&
+             uart_is_readable(avr_uart);
+         ++count)
+    {
+        const char received =
+            static_cast<char>(
+                uart_getc(avr_uart));
+
+        process_avr_byte(
+            received,
+            receiver,
+            state);
+    }
+}
+
+
+void start_integration_step(
+    IntegrationTestState& state,
+    std::uint64_t now_us)
+{
+    const IntegrationStep& step =
+        integration_sequence[state.step_index];
+
+    state.step_started_us = now_us;
+    state.ack_received = false;
+    state.ack_warning_printed = false;
+
+    uart_write_blocking(
+        avr_uart,
+        reinterpret_cast<const std::uint8_t*>(
+            step.command),
+        step.command_length);
+
+    std::printf(
+        "TX -> %.*s\n",
+        static_cast<int>(
+            step.command_length - 2),
+        step.command);
+}
+
+
+void service_integration_timing(
+    IntegrationTestState& state,
+    std::uint64_t now_us)
+{
+    const std::uint64_t elapsed_us =
+        now_us - state.step_started_us;
+
+    if (!state.ack_received &&
+        !state.ack_warning_printed &&
+        elapsed_us >= integration_ack_timeout_us)
+    {
+        state.ack_warning_printed = true;
+        std::printf(
+            "WARNING: no ACK,%s received within 1 second; continuing\n",
+            integration_sequence[
+                state.step_index].expected_ack_value);
+    }
+
+    if (elapsed_us < integration_step_duration_us)
+    {
+        return;
+    }
+
+    state.step_index =
+        (state.step_index + 1) %
+        integration_sequence_length;
+
+    start_integration_step(
+        state,
+        now_us);
+}
+
+
+[[noreturn]]
+void run_avr_integration_test()
+{
+    stdio_init_all();
+
+    // GP0 and GP1 are dedicated to the Pico-to-AVR UART0 link.
+    gpio_set_function(
+        avr_uart_tx_pin,
+        UART_FUNCSEL_NUM(
+            uart0,
+            avr_uart_tx_pin));
+    gpio_set_function(
+        avr_uart_rx_pin,
+        UART_FUNCSEL_NUM(
+            uart0,
+            avr_uart_rx_pin));
+
+    uart_init(
+        avr_uart,
+        avr_uart_baud_rate);
+    uart_set_format(
+        avr_uart,
+        8,
+        1,
+        UART_PARITY_NONE);
+    uart_set_hw_flow(
+        avr_uart,
+        false,
+        false);
+    uart_set_fifo_enabled(
+        avr_uart,
+        true);
+
+    // Allow USB stdio time to enumerate without waiting forever for it.
+    sleep_ms(1'000);
+
+    std::printf(
+        "=== AVR MOTOR INTEGRATION TEST ===\n");
+    std::printf(
+        "UART0 GP0 TX GP1 RX 115200 8N1 no flow control\n");
+    std::printf(
+        "Sequence: 25 50 75 100 75 50 25 STOP; 5 seconds each\n");
+
+    UartLineReceiver receiver{};
+    IntegrationTestState state{};
+
+    start_integration_step(
+        state,
+        time_us_64());
+
+    while (true)
+    {
+        service_avr_uart(
+            receiver,
+            state);
+
+        service_integration_timing(
+            state,
+            time_us_64());
+
+        // Yield briefly while continuing to service UART throughout each
+        // five-second command state.
+        sleep_ms(1);
+    }
+}
+#endif
 
 constexpr uint UP_BUTTON_PIN = 10;
 constexpr uint DOWN_BUTTON_PIN = 11;
@@ -3571,6 +3971,9 @@ void refresh_display(const UiState& ui)
 
 int main()
 {
+#if MEDUSA_AVR_INTEGRATION_TEST
+    run_avr_integration_test();
+#else
     stdio_init_all();
 
     ssd1322::initialise_hardware();
@@ -3699,4 +4102,5 @@ int main()
 
         sleep_ms(input_poll_time_ms);
     }
+#endif
 }
